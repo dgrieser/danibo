@@ -112,6 +112,43 @@ All filters of the website's "Erweiterte Suche" are supported:
 
 Every command accepts `--json`.
 
+### Download the photos of all houses
+
+```sh
+./danibo.py download-photos ~/Pictures/danibo                    # everything
+./danibo.py download-photos ~/Pictures/danibo --max-per-house 5  # a selection
+```
+
+The target folder is required. It gets one subfolder per house, named after
+the house id that `details` and the other commands take. Files are called
+`<size>-<position>-<key>.jpg`, for example `large-001-4126e0a708.jpg`: they sort
+in the order the website shows them, and different sizes stay apart.
+
+Each photo has a `.json` file of the same name with the metadata of its house:
+name, address, area, GPS position (`latitude`, `longitude`, WGS 84), a map
+link, size, capacity, facilities, rating and website link, plus the photo's
+source URL. `houses.csv` in the target folder lists all houses of the latest
+run, and a generated `README.md` explains the folder.
+
+The positions come from Danibo and mark the individual house: compared with the
+Danish address register (DAR), 680 of 684 were within 25 m. Danibo has none for
+a few houses; `DAR_POSITIONS` in `danibo.py` fills those known on 2026-12-27.
+`positionSource` tells the two apart.
+
+- Covers every house with at least one bookable period;
+  `--include-unbookable` adds the rest of the catalogue.
+- Expect about 26,000 photos and 2.5 GB for `--size Large` (the default).
+- Safe to interrupt: running the same command again only fetches photos that
+  are missing. If the website reorders a gallery, stored photos are renumbered.
+  Photos that disappeared from the website are kept.
+- API requests stay throttled as usual. The photos are static files and load
+  `--workers` at a time (default 6), with retries on transient errors. If
+  the server refuses three houses in a row, the command gives up.
+- Exits with status 1 if anything could not be downloaded.
+
+The photos belong to Danibo and the house owners, so get permission before
+publishing them, and keep the folder out of this repository.
+
 ## Prices, currency, availability
 
 - `search` returns prices as shown on the German site version (**EUR**,

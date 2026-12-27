@@ -16,7 +16,11 @@ Stdlib only — no third-party dependencies. Python 3.8+.
 """
 
 import argparse
+import concurrent.futures
+import csv
 import hashlib
+import http.client
+import io
 import json
 import os
 import random
@@ -94,6 +98,19 @@ FACILITY_FIELDS = {
 # so a house can only be known to have them by asking the server (see
 # resolve_facilities).
 HIDDEN_FACILITIES = sorted(set(FACILITIES) - set(FACILITY_FIELDS))
+
+# Positions (latitude, longitude) of houses for which Danibo has none, by house
+# id. Looked up by address in the Danish address register DAR on 2026-12-27.
+DAR_POSITIONS = {
+    7928: (55.427082, 8.381426),  # Vindgaf 35
+    8891: (55.432049, 8.372310),  # Dalen 46
+    9131: (55.435502, 8.367608),  # Golfstien 7E, lejl. 10
+    9134: (55.434578, 8.369024),  # Flisestien 2
+    9197: (55.352237, 8.453673),  # Vesten Sandene 48
+    9200: (55.409042, 8.394555),  # Ternevej 17
+    9409: (55.418610, 8.379506),  # Helmvej 19
+    9454: (55.431644, 8.386530),  # Larses Toft 2
+}
 
 # language code -> numeric languageId used by /api/period
 LANGUAGE_IDS = {"de": 1, "da": 2}
@@ -335,6 +352,232 @@ def get_house_photos(client, house_id, size="Medium", language="de"):
                             {"size": size, "type": "Default", "language": lang_id},
                             cache_ttl=86400)
     return [m["url"] for m in media if m.get("url")]
+
+
+def list_catalogue(client, include_unbookable=False, language="de"):
+    """Every house on danibo.dk, found by searching without dates.
+
+    The API then fills in each house's next bookable stay and leaves the dates
+    empty for houses that cannot be booked at all.
+    """
+    hits, _, _ = search_houses(client, None, None, adults=1, bedrooms=0,
+                               bathrooms=0, language=language, page_size=100)
+    houses = {h["id"]: h for h in hits}
+    return [h for h in houses.values() if include_unbookable or h.get("arrival")]
+
+
+# File extension per image content type; anything else is not saved.
+IMAGE_TYPES = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/avif": ".avif",
+}
+
+
+def photo_key(url):
+    """Short stable id of a photo URL, used to recognise finished downloads."""
+    return hashlib.sha256(url.encode()).hexdigest()[:10]
+
+
+class BrokenPhotoError(ApiError):
+    """This one photo is unusable; says nothing about the server's health."""
+
+
+def fetch_image(client, url):
+    """Download one photo. Returns (bytes, extension), raises ApiError."""
+    if not url.startswith(("https://", "http://")):
+        raise BrokenPhotoError(f"not a web address: {url}")
+    req = urllib.request.Request(urllib.parse.quote(url, safe="/:?&=%,;+@~!$'()*#"),
+                                 headers={"User-Agent": USER_AGENT})
+    delay = 2.0
+    for attempt in range(client.retries + 1):
+        wait = delay
+        try:
+            with urllib.request.urlopen(req, timeout=client.timeout) as resp:
+                ext = IMAGE_TYPES.get(resp.headers.get_content_type())
+                blob = resp.read()
+            if not ext or not blob:
+                raise BrokenPhotoError(f"no image at {url}")
+            return blob, ext
+        except urllib.error.HTTPError as exc:
+            exc.close()  # it holds the connection; the headers stay readable
+            error = f"HTTP {exc.code} for {url}"
+            if exc.code in (404, 410):
+                raise BrokenPhotoError(error) from exc
+            if exc.code not in (429, 500, 502, 503, 504):
+                raise ApiError(error) from exc
+            try:
+                wait = max(wait, float(exc.headers.get("Retry-After") or 0))
+            except ValueError:
+                pass
+        except (OSError, http.client.HTTPException) as exc:
+            error = f"{type(exc).__name__} for {url}: {exc}"
+        if attempt < client.retries:
+            client._log(f"{error}, retrying in {wait:.1f}s")
+            time.sleep(wait + random.uniform(0, 1))
+            delay *= 2
+    raise ApiError(error)
+
+
+def photo_name(size, position, key, ext):
+    """<size>-<position>-<key>.<ext>: sizes stay apart, photos sort in site order."""
+    return f"{size.lower()}-{position:03d}-{key}{ext}"
+
+
+def write_file(dest, blob):
+    """Write bytes to dest without ever leaving a partial file there."""
+    part = dest + ".part"
+    try:
+        with open(part, "wb") as fh:
+            fh.write(blob)
+        os.replace(part, dest)
+    except OSError as exc:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise ApiError(f"cannot write {dest}: {exc.strerror}") from exc
+
+
+def save_sidecar(directory, name, url, size, position, meta):
+    """Store the metadata of one photo under the photo's name, as .json."""
+    record = {**meta, "photo": {"file": name, "position": position, "size": size,
+                                "sourceUrl": url}}
+    write_file(os.path.join(directory, os.path.splitext(name)[0] + ".json"),
+               (json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+
+
+def save_photo(client, url, directory, size, position, meta):
+    """Store one photo with its metadata and return the photo's byte count."""
+    blob, ext = fetch_image(client, url)
+    name = photo_name(size, position, photo_key(url), ext)
+    write_file(os.path.join(directory, name), blob)
+    save_sidecar(directory, name, url, size, position, meta)
+    return len(blob)
+
+
+# Fields of simplify_house that describe the house itself. The others belong to
+# one particular stay, and a search without dates does not even price it.
+METADATA_FIELDS = (
+    "id", "name", "type", "address", "location", "latitude", "longitude",
+    "positionSource", "summary", "maxPersons", "maxPets", "bedrooms", "bathrooms", "squareMeters",
+    "buildYear", "distanceToCoastM", "distanceToStoreM", "rating", "ratingCount",
+    "facilities",
+)
+
+
+def house_metadata(house):
+    """Stay-independent description of a raw search hit, incl. GPS position."""
+    record = simplify_house(house, None)
+    record["positionSource"] = None
+    if record["latitude"] and record["longitude"]:
+        record["positionSource"] = "danibo"
+    elif record["id"] in DAR_POSITIONS:
+        record["latitude"], record["longitude"] = DAR_POSITIONS[record["id"]]
+        record["positionSource"] = "dar"
+    meta = {key: record[key] for key in METADATA_FIELDS}
+    meta["url"] = house_url(meta["id"])
+    meta["mapUrl"] = None
+    if meta["positionSource"]:
+        meta["mapUrl"] = ("https://www.google.com/maps/search/?api=1&query="
+                          f"{meta['latitude']},{meta['longitude']}")
+    return meta
+
+
+def save_overview(root, metas):
+    """Store all houses in one table, houses.csv; column "id" is the subfolder."""
+    out = io.StringIO()
+    writer = csv.DictWriter(out, (*METADATA_FIELDS, "url", "mapUrl"), lineterminator="\n")
+    writer.writeheader()
+    for meta in metas:
+        writer.writerow({**meta, "facilities": " ".join(meta["facilities"])})
+    write_file(os.path.join(root, "houses.csv"), out.getvalue().encode("utf-8"))
+
+
+README_TITLE = "# Danibo house photos"
+
+
+def save_readme(root, metas, photos, size):
+    """Explain the folder in README.md, unless that file is somebody else's."""
+    path = os.path.join(root, "README.md")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            if fh.readline().rstrip() != README_TITLE:
+                return
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise ApiError(f"cannot read {path}: {exc.strerror}") from exc
+    missing = [str(m["id"]) for m in metas if not m["positionSource"]]
+    text = f"""{README_TITLE}
+
+Photos and data of holiday homes on Fanø, Denmark, from
+[danibo.dk](https://www.danibo.dk/de/).
+
+- Retrieved: {time.strftime("%Y-%m-%d")}
+- Houses: {len(metas)}
+- Photos: {photos} (size {size})
+
+## Files
+
+| Path | Content |
+| --- | --- |
+| `houses.csv` | All houses, one row each. Column `id` is the folder name. |
+| `<id>/` | One folder per house, named after the Danibo house id. |
+| `<id>/<size>-<position>-<key>.jpg` | Photo; a few are `.png`. `position` is the order on the website, `key` identifies the source URL. |
+| `<id>/<size>-<position>-<key>.json` | Metadata of the photo with the same name: the house and the photo's source. |
+
+## Metadata
+
+- `name`: Danibo catalogue number. `address`, `location`: street and area.
+- `latitude`, `longitude`: GPS position of the house, WGS 84, decimal degrees.
+- `positionSource`: `danibo`, or `dar` (Danish address register) where Danibo has no position.
+- `distanceToCoastM`, `distanceToStoreM`: metres. `squareMeters`: living area.
+- `facilities`: only those the Danibo search reports. A missing entry does not mean the house lacks it.
+- `url`: page on danibo.dk. `mapUrl`: position on Google Maps.
+- Houses without position: {", ".join(missing) or "none"}.
+
+## Rights
+
+The photos belong to Danibo or the house owners. Do not publish them without permission.
+"""
+    write_file(path, text.encode("utf-8"))
+
+
+def sync_saved_photos(directory, size, urls, meta):
+    """Bring the photos of previous runs up to date without downloading them.
+
+    Moves each photo to its current position, rewrites its metadata and returns
+    the set of URLs that are already stored. Photos that are no longer listed on
+    the website stay as they are.
+    """
+    try:
+        os.makedirs(directory, exist_ok=True)
+        names = os.listdir(directory)
+        saved = {}
+        for name in names:
+            stem, ext = os.path.splitext(name)
+            parts = stem.split("-")
+            if ext in IMAGE_TYPES.values() and len(parts) == 3 and parts[0] == size.lower():
+                saved[parts[2]] = (name, stem, ext)
+        present = set()
+        for position, url in enumerate(urls, 1):
+            key = photo_key(url)
+            if key in saved:
+                name, stem, ext = saved[key]
+                current = photo_name(size, position, key, ext)
+                if name != current:
+                    os.replace(os.path.join(directory, name),
+                               os.path.join(directory, current))
+                    if stem + ".json" in names:
+                        os.remove(os.path.join(directory, stem + ".json"))
+                save_sidecar(directory, current, url, size, position, meta)
+                present.add(url)
+        return present
+    except OSError as exc:
+        raise ApiError(f"cannot use folder {directory}: {exc.strerror}") from exc
 
 
 def get_quote(client, house_id, arrival, departure, adults=2, pets=0, language="de"):
@@ -580,6 +823,90 @@ def cmd_photos(args, client):
             print(url)
 
 
+def cmd_download_photos(args, client):
+    root = os.path.abspath(os.path.expanduser(args.folder))
+    try:
+        os.makedirs(root, exist_ok=True)
+    except OSError as exc:
+        sys.exit(f"error: cannot use folder {root}: {exc.strerror}")
+
+    houses = list_catalogue(client, args.include_unbookable, args.language)
+    metas = {h["id"]: house_metadata(h) for h in houses}
+    overview = sorted(metas.values(), key=lambda m: m["id"])
+    save_overview(root, overview)
+    downloaded = skipped = size = dead_houses = 0
+    errors = []
+    aborted = False
+    # Houses run one after another, so the API throttle keeps applying; only the
+    # photos of a single house, which are static files, load in parallel.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
+        for number, house in enumerate(houses, 1):
+            house_id = house["id"]
+            saved = failed = 0
+            blocked = False
+            wanted = []
+            jobs = []
+            directory = os.path.join(root, str(house_id))
+            try:
+                urls = list(dict.fromkeys(get_house_photos(
+                    client, house_id, size=args.size, language=args.language)))
+                wanted = urls[:args.max_per_house]
+                if wanted:
+                    present = sync_saved_photos(directory, args.size, urls,
+                                                metas[house_id])
+                    jobs = [pool.submit(save_photo, client, url, directory,
+                                        args.size, position, metas[house_id])
+                            for position, url in enumerate(wanted, 1)
+                            if url not in present]
+                    skipped += len(wanted) - len(jobs)
+            except ApiError as exc:
+                failed = 1
+                blocked = True
+                errors.append({"houseId": house_id, "error": str(exc)})
+            try:
+                for job in jobs:
+                    try:
+                        size += job.result()
+                        saved += 1
+                    except ApiError as exc:
+                        failed += 1
+                        blocked = blocked or not isinstance(exc, BrokenPhotoError)
+                        errors.append({"houseId": house_id, "error": str(exc)})
+            except KeyboardInterrupt:
+                # Leaving the pool waits for its queue, so empty that first.
+                for job in jobs:
+                    job.cancel()
+                raise
+            downloaded += saved
+            print(f"[{number}/{len(houses)}] house {house_id}: {saved} new, "
+                  f"{len(wanted)} selected" + (f", {failed} failed" if failed else ""),
+                  file=sys.stderr, flush=True)
+
+            # A server that refuses everything should not be asked 700 times.
+            # Broken photos do not count: they would stop every rerun here.
+            dead_houses = dead_houses + 1 if blocked and not saved else 0
+            if dead_houses >= 3:
+                aborted = True
+                break
+
+    save_readme(root, overview, downloaded + skipped, args.size)
+    if args.json:
+        json.dump({"folder": root, "size": args.size, "houses": len(houses),
+                   "downloaded": downloaded, "alreadyPresent": skipped,
+                   "bytes": size, "aborted": aborted, "errors": errors},
+                  sys.stdout, ensure_ascii=False, indent=2)
+        print()
+    else:
+        print(f"{downloaded} photos downloaded ({size / 1e6:.1f} MB), "
+              f"{skipped} already present, {len(houses)} houses, folder {root}")
+    if errors:
+        for err in errors[:10]:
+            print(f"failed: house {err['houseId']}: {err['error']}", file=sys.stderr)
+        sys.exit(f"error: {len(errors)} downloads failed"
+                 + (", stopped after 3 failing houses in a row" if aborted else "")
+                 + "; run the same command again to fetch the rest")
+
+
 def cmd_quote(args, client):
     data = get_quote(client, args.house_id, args.arrival, args.departure,
                      adults=args.adults, pets=args.pets, language=args.language)
@@ -613,6 +940,12 @@ def cmd_availability(args, client):
             print("No bookable periods found in the requested window.")
         for p in pairs:
             print(f"{p['arrival']} → {p['departure']}")
+
+
+def positive_int(value):
+    if not value.isdigit() or int(value) < 1:
+        raise argparse.ArgumentTypeError(f"invalid number '{value}', expected 1 or more")
+    return int(value)
 
 
 def build_parser():
@@ -698,6 +1031,20 @@ def build_parser():
     p.add_argument("--size", choices=["Small", "Medium", "Large"], default="Large")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_photos)
+
+    p = sub.add_parser("download-photos", parents=[common],
+                       help="download photos and metadata of all bookable houses into a folder")
+    p.add_argument("folder", help="target folder, created if missing; "
+                                  "gets one subfolder per house id")
+    p.add_argument("--size", choices=["Small", "Medium", "Large"], default="Large")
+    p.add_argument("--max-per-house", type=positive_int, metavar="N",
+                   help="only the first N photos of each house (default: all)")
+    p.add_argument("--include-unbookable", action="store_true",
+                   help="also cover houses without any bookable period")
+    p.add_argument("--workers", type=positive_int, default=6, metavar="N",
+                   help="parallel photo downloads (default: 6)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_download_photos)
 
     p = sub.add_parser("quote", parents=[common], help="exact booking price (DKK) for a house and date range")
     p.add_argument("house_id", type=int)
